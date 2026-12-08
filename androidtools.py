@@ -1292,8 +1292,11 @@ def ensure_keystore(keytool_path: str) -> Path | None:
     if toolkit_candidate.is_file():
         return toolkit_candidate
 
-    ensure_dir(DATA_DIR)
     generated_path = DATA_DIR / KEYSTORE_NAME
+    if generated_path.is_file():
+        return generated_path
+
+    ensure_dir(DATA_DIR)
     result = subprocess.run(
         [
             keytool_path,
