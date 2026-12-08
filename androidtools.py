@@ -95,7 +95,8 @@ BUNDLETOOL_EXTRA_LIB_URLS = {
     "annotations-13.0.jar": "https://repo.maven.apache.org/maven2/org/jetbrains/annotations/13.0/annotations-13.0.jar",
 }
 AAPT2_VERSION = "7.3.0-alpha07-8248216"
-AAPT2_JAR_URL = f"https://dl.google.com/dl/android/maven2/com/android/tools/build/aapt2/{AAPT2_VERSION}/aapt2-{AAPT2_VERSION}-osx.jar"
+SPARSE_AAPT2_VERSION = "8.12.3-13700139"
+SPARSE_AAPT2_OPTION = "--force-sparse-encoding"
 
 KEYSTORE_NAME = "debug.keystore"
 KEY_ALIAS = "androiddebugkey"
@@ -164,6 +165,7 @@ selected_file_var: tk.StringVar | None = None
 firebase_file_var: tk.StringVar | None = None
 firebase_package_var: tk.StringVar | None = None
 install_log_widget: tk.Text | None = None
+plain_log_widget: tk.Text | None = None
 active_log_var: tk.StringVar | None = None
 active_log_label: ttk.Label | None = None
 current_log_module = "package"
@@ -413,13 +415,53 @@ def format_log_line(text: str) -> str:
     return f"[{timestamp}] {text.rstrip()}\n"
 
 
+def plain_log_line(line: str) -> str:
+    timestamp, _, entry = line.partition("] ")
+    if not timestamp.startswith("[") or not entry:
+        return ""
+    if entry.startswith(("bundle_ID：", "内存大小：", "构建版本号：", "版本名称：")):
+        return f"{timestamp[-8:]}  {entry.replace('bundle_ID：', '应用包名：', 1)}"
+    if not entry.startswith("["):
+        return ""
+    tag, _, message = entry[1:].partition("] ")
+    message = message.split("\n", 1)[0].strip()
+    if not message:
+        return ""
+    if tag in {"失败", "异常", "警告"}:
+        if message.startswith("build-apks"):
+            message = "安装包转换失败，尚未向设备发起安装。请查看「原始日志」定位具体原因。"
+        elif message.startswith("install-apks"):
+            message = "安装包已转换，但设备安装失败。请查看「原始日志」中的设备返回信息。"
+        elif message.startswith("自动准备 aapt2 失败"):
+            message = "无法准备转换工具。请检查网络，或查看「原始日志」了解原因。"
+        else:
+            message = re.split(r"[:：]", message, maxsplit=1)[0] + "。详情见「原始日志」。"
+    elif tag == "步骤":
+        progress = {
+            "使用 bundletool 转换": "正在把 AAB 转成设备可安装的文件。",
+            "开始安装 APKS": "转换完成，正在发送到设备安装。",
+            "未检测到 aapt2": "正在下载安装包转换工具。",
+            "当前 aapt2 不支持": "旧版转换工具无法处理这个包，正在用兼容版本重试。",
+            "正在下载": "正在下载工具所需组件。",
+        }
+        message = next((label for prefix, label in progress.items() if message.startswith(prefix)), message)
+        if message.startswith(("已检测到 bundletool", "尝试下载")):
+            return ""
+    elif tag not in {"日志", "选择", "设备", "完成", "提示", "建议", "状态", "目标", "解析"}:
+        return ""
+    return f"{timestamp[-8:]}  {message}\n"
+
+
 def render_active_log() -> None:
-    if install_log_widget is None:
-        return
-    install_log_widget.delete("1.0", "end")
-    for line in module_log_history.get(current_log_module, []):
-        install_log_widget.insert("end", line)
-    install_log_widget.see("end")
+    lines = module_log_history.get(current_log_module, [])
+    for widget, content in (
+        (install_log_widget, "".join(lines) if install_log_widget is not None else ""),
+        (plain_log_widget, "".join(map(plain_log_line, lines)) if plain_log_widget is not None else ""),
+    ):
+        if widget is not None:
+            widget.delete("1.0", "end")
+            widget.insert("end", content)
+            widget.see("end")
 
 
 def select_log_module(module: str) -> None:
@@ -440,7 +482,12 @@ def append_module_log(module: str, text: str) -> None:
     line = format_log_line(text)
     module_log_history.setdefault(module, []).append(line)
     if module == current_log_module:
-        render_active_log()
+        if install_log_widget is not None:
+            install_log_widget.insert("end", line)
+            install_log_widget.see("end")
+        if plain_log_widget is not None and (summary := plain_log_line(line)):
+            plain_log_widget.insert("end", summary)
+            plain_log_widget.see("end")
 
 
 def append_install_log(text: str, *, module: str = "package") -> None:
@@ -1136,18 +1183,43 @@ def build_bundletool_java_cmd(java_path: str, jar_path: Path) -> list[str]:
     return [java_path, "-cp", os.pathsep.join(class_path_items), BUNDLETOOL_MAIN_CLASS]
 
 
-def ensure_aapt2_available() -> str | None:
-    existing = resolve_aapt_path()
-    if existing is not None:
-        return existing
+def find_sparse_aapt2() -> str | None:
+    cached = DATA_DIR / "aapt2" / SPARSE_AAPT2_VERSION / "aapt2"
+    if cached.is_file() and os.access(cached, os.X_OK):
+        return str(cached)
+    sdk_roots = [
+        *(Path(value) for key in ("ANDROID_HOME", "ANDROID_SDK_ROOT") if (value := os.environ.get(key))),
+        Path.home() / "Library/Android/sdk",
+    ]
+    candidates = {binary for root in sdk_roots for binary in (root / "build-tools").glob("*/aapt2")}
+    for binary in sorted(candidates, reverse=True):
+        try:
+            result = subprocess.run([str(binary), "convert", "--help"], stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, timeout=3, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if SPARSE_AAPT2_OPTION in result.stdout:
+            return str(binary)
+    return None
 
+
+def ensure_aapt2_available(*, sparse: bool = False) -> str | None:
+    if not sparse:
+        existing = resolve_aapt_path()
+        if existing is not None:
+            return existing
+
+    version = SPARSE_AAPT2_VERSION if sparse else AAPT2_VERSION
     aapt2_dir = DATA_DIR / "aapt2"
+    if sparse:
+        aapt2_dir /= version
     ensure_dir(aapt2_dir)
-    jar_target = aapt2_dir / f"aapt2-{AAPT2_VERSION}-osx.jar"
+    jar_target = aapt2_dir / f"aapt2-{version}-osx.jar"
+    jar_url = f"https://dl.google.com/dl/android/maven2/com/android/tools/build/aapt2/{version}/{jar_target.name}"
     temp_target = jar_target.with_suffix(".jar.download")
     try:
-        append_install_log(f"[步骤] 未检测到 aapt2，开始下载：{AAPT2_JAR_URL}")
-        download_file(AAPT2_JAR_URL, temp_target)
+        append_install_log(f"[步骤] 未检测到 aapt2，开始下载：{jar_url}")
+        download_file(jar_url, temp_target)
         temp_target.replace(jar_target)
         with zipfile.ZipFile(jar_target) as archive:
             binary_name = next((name for name in archive.namelist() if name.endswith("/aapt2") or name == "aapt2"), None)
@@ -1580,7 +1652,8 @@ def run_convert_and_install_aab(aab_path: Path) -> None:
         if jar_path is None:
             set_status(f"未找到 {JAR_NAME}", tone="error")
             return
-        aapt2_path = ensure_aapt2_available()
+        preferred_aapt2 = find_sparse_aapt2()
+        aapt2_path = preferred_aapt2 or ensure_aapt2_available()
         if aapt2_path is None:
             set_status("未找到 aapt2", tone="error")
             return
@@ -1604,13 +1677,25 @@ def run_convert_and_install_aab(aab_path: Path) -> None:
             f"--ks-pass=pass:{KEY_PASS}",
             f"--ks-key-alias={KEY_ALIAS}",
             f"--key-pass=pass:{KEY_PASS}",
-            f"--aapt2={aapt2_path}",
             "--local-testing",
         ]
-        append_install_log("[命令] " + " ".join(build_cmd))
-        build_result = subprocess.run(build_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
-        if build_result.stdout.strip():
-            append_install_log(build_result.stdout.strip())
+
+        def build_apks(binary: str) -> subprocess.CompletedProcess[str]:
+            command = [*build_cmd, f"--aapt2={binary}"]
+            append_install_log("[命令] " + " ".join(command))
+            result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
+            if result.stdout.strip():
+                append_install_log(result.stdout.strip())
+            return result
+
+        build_result = build_apks(aapt2_path)
+        if (preferred_aapt2 is None and build_result.returncode != 0
+                and f"unknown option '{SPARSE_AAPT2_OPTION}'" in build_result.stdout):
+            append_install_log(f"[步骤] 当前 aapt2 不支持 {SPARSE_AAPT2_OPTION}，准备兼容版本并重试。")
+            compatible_aapt2 = ensure_aapt2_available(sparse=True)
+            if compatible_aapt2 is not None:
+                out_path.unlink(missing_ok=True)
+                build_result = build_apks(compatible_aapt2)
         if build_result.returncode != 0:
             set_status(f"AAB 转换失败：{aab_path.name}", tone="error")
             append_install_log(f"[失败] build-apks 退出码：{build_result.returncode}")
@@ -2185,7 +2270,7 @@ def bind_log_module_area(widget, module: str, *, exclude: set | None = None) -> 
 
 
 def build_ui() -> None:
-    global status_var, status_label, record_button, selected_file_var, firebase_file_var, firebase_package_var, install_log_widget, active_log_var, active_log_label, apk_button, aab_button, parse_button, firebase_button, ui_root
+    global status_var, status_label, record_button, selected_file_var, firebase_file_var, firebase_package_var, install_log_widget, plain_log_widget, active_log_var, active_log_label, apk_button, aab_button, parse_button, firebase_button, ui_root
 
     if platform.system() != "Darwin":
         show_startup_error("系统不支持", "这个版本仅面向 macOS。")
@@ -2369,38 +2454,97 @@ def build_ui() -> None:
     )
     active_log_label.grid(row=2, column=0, sticky="w", pady=(0, 8))
 
-    console_panel = tk.Frame(
-        install_body,
-        bg=UI_CONSOLE_BG,
-        highlightthickness=1,
-        highlightbackground=UI_BORDER_SOFT,
-        highlightcolor=BLUE,
-        bd=0,
-    )
-    console_panel.grid(row=3, column=0, sticky="nsew")
-    console_panel.columnconfigure(0, weight=1)
-    console_panel.rowconfigure(0, weight=1)
+    style.layout("LogTab.TButton", [("Button.padding", {
+        "sticky": "nswe", "children": [("Button.label", {"sticky": "nswe"})],
+    })])
+    for tab_style, background, foreground in (
+        ("LogTab.TButton", UI_PANEL_ALT, UI_SUBTEXT),
+        ("Selected.LogTab.TButton", SOFT_BLUE, BLUE),
+    ):
+        style.configure(tab_style, background=background, foreground=foreground,
+                        font=("SF Pro Text", 11, "bold"), padding=(13, 6), anchor="center")
+        style.map(tab_style, foreground=[("active", BLUE)])
+    scroll_style = "LogDark.Vertical.TScrollbar"
+    style.layout(scroll_style, [("Vertical.Scrollbar.trough", {
+        "sticky": "ns", "children": [("Vertical.Scrollbar.thumb", {"sticky": "nswe"})],
+    })])
+    style.configure(scroll_style, troughcolor=UI_CONSOLE_BG, background="#4D5D75", bordercolor=UI_CONSOLE_BG,
+                    lightcolor="#4D5D75", darkcolor="#4D5D75", borderwidth=0, width=6, gripcount=0)
+    style.map(scroll_style, background=[("active", "#7084A0")])
 
-    install_log_widget = tk.Text(
-        console_panel,
-        height=18,
-        bg=UI_CONSOLE_BG,
-        fg=UI_CONSOLE_TEXT,
-        insertbackground=UI_CONSOLE_TEXT,
-        selectbackground=BLUE,
-        selectforeground="#FFFFFF",
-        relief="flat",
-        borderwidth=0,
-        highlightthickness=0,
-        font=("SF Mono", 11),
-        padx=14,
-        pady=12,
-        wrap="word",
-    )
-    install_log_widget.grid(row=0, column=0, sticky="nsew")
-    log_scrollbar = ttk.Scrollbar(console_panel, orient="vertical", command=install_log_widget.yview)
-    log_scrollbar.grid(row=0, column=1, sticky="ns")
-    install_log_widget.configure(yscrollcommand=log_scrollbar.set)
+    log_area = tk.Frame(install_body, bg=UI_CONSOLE_BG, bd=0)
+    log_area.grid(row=3, column=0, sticky="nsew")
+    log_area.columnconfigure(0, weight=1)
+    log_area.rowconfigure(1, weight=1)
+    tab_bar = tk.Frame(log_area, bg=UI_PANEL, bd=0)
+    tab_bar.grid(row=0, column=0, sticky="ew")
+    tab_controls: list[tuple[ttk.Button, tk.Frame, tk.Frame]] = []
+    selected_log_tab = 0
+
+    def update_log_tabs() -> None:
+        focused = tab_bar.focus_get()
+        for index, (button, border, _) in enumerate(tab_controls):
+            selected = index == selected_log_tab
+            button.state(["selected" if selected else "!selected"])
+            button.configure(style="Selected.LogTab.TButton" if selected else "LogTab.TButton")
+            border.configure(bg=BLUE if focused is button else "#A9BBE5" if selected else "#BAC4D2")
+
+    def select_log_tab(index: int, *, focus: bool = False) -> None:
+        nonlocal selected_log_tab
+        if index != selected_log_tab:
+            tab_controls[index][2].tkraise()
+        selected_log_tab = index
+        if focus:
+            tab_controls[index][0].focus_set()
+        update_log_tabs()
+
+    def navigate_log_tabs(index: int) -> str:
+        select_log_tab(index % len(tab_controls), focus=True)
+        return "break"
+
+    def add_log_tab(label: str, *, raw: bool = False) -> tk.Text:
+        index = len(tab_controls)
+        border = tk.Frame(tab_bar, bg=UI_BORDER_SOFT, padx=1, pady=1, bd=0)
+        border.grid(row=0, column=index, padx=(0, 6), pady=(0, 6), sticky="ew")
+        button = ttk.Button(border, text=label, style="LogTab.TButton",
+                            command=lambda: select_log_tab(index))
+        button.pack(fill="both", expand=True)
+        button.bind("<FocusIn>", lambda _event: update_log_tabs())
+        button.bind("<FocusOut>", lambda _event: tab_bar.after_idle(update_log_tabs))
+        button.bind("<Left>", lambda _event: navigate_log_tabs(index - 1))
+        button.bind("<Right>", lambda _event: navigate_log_tabs(index + 1))
+        button.bind("<Return>", lambda _event: navigate_log_tabs(index))
+
+        console_panel = tk.Frame(log_area, bg=UI_CONSOLE_BG, bd=0)
+        console_panel.grid(row=1, column=0, sticky="nsew")
+        console_panel.columnconfigure(0, weight=1)
+        console_panel.rowconfigure(0, weight=1)
+        widget = tk.Text(console_panel, height=17, takefocus=lambda _path: int(index == selected_log_tab),
+                         bg=UI_CONSOLE_BG, fg=UI_CONSOLE_TEXT,
+                         insertbackground=UI_CONSOLE_TEXT, selectbackground=BLUE,
+                         selectforeground="#FFFFFF", relief="flat", borderwidth=0,
+                         highlightthickness=0, font=("SF Mono" if raw else "SF Pro Text", 11),
+                         padx=16, pady=12, spacing3=2 if raw else 6, wrap="word")
+        widget.grid(row=0, column=0, sticky="nsew")
+        scrollbar = ttk.Scrollbar(console_panel, style=scroll_style, orient="vertical", command=widget.yview)
+        scrollbar.grid(row=0, column=1, sticky="ns", padx=(0, 6), pady=7)
+
+        def update_scrollbar(first: str, last: str) -> None:
+            scrollbar.set(first, last)
+            if float(first) == 0 and float(last) == 1:
+                scrollbar.grid_remove()
+            else:
+                scrollbar.grid()
+
+        widget.configure(yscrollcommand=update_scrollbar)
+        tab_controls.append((button, border, console_panel))
+        return widget
+
+    plain_log_widget = add_log_tab("日志解读")
+    install_log_widget = add_log_tab("原始日志", raw=True)
+    # Keep both panes mapped so switching never exposes the parent between redraws.
+    tab_controls[selected_log_tab][2].tkraise()
+    update_log_tabs()
     append_install_log("[日志] 安装、解析进度会显示在这里。")
     select_log_module("package")
     bind_log_module_area(install_card.header, "package")  # type: ignore[attr-defined]
