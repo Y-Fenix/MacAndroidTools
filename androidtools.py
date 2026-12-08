@@ -427,7 +427,9 @@ def plain_log_line(line: str) -> str:
     message = message.split("\n", 1)[0].strip()
     if not message:
         return ""
-    if tag in {"失败", "异常", "警告"}:
+    if tag == "失败原因":
+        pass  # The operation already condensed its tool output into one result.
+    elif tag in {"失败", "异常", "警告"}:
         if message.startswith("build-apks"):
             message = "安装包转换失败，尚未向设备发起安装。请查看「原始日志」定位具体原因。"
         elif message.startswith("install-apks"):
@@ -498,6 +500,46 @@ def post_install_log(text: str, *, module: str = "package") -> None:
     if ui_root is None:
         return
     ui_root.after(0, lambda: append_install_log(text, module=module))
+
+
+def explain_package_failure(stage: str, returncode: int, output: str) -> str:
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    for line in reversed(lines):
+        failure = re.search(r"\b(INSTALL_(?:FAILED|PARSE_FAILED)(?:_[A-Z0-9]+)+)\b(?:\s*:\s*([^\]]+))?", line)
+        if failure:
+            code, detail = failure.groups()
+            if code == "INSTALL_FAILED_UPDATE_INCOMPATIBLE" and detail and "signatures do not match" in detail:
+                package = re.search(r"Existing package (\S+)", detail)
+                name = f"（{package[1]}）" if package else ""
+                return f"{stage}。设备已安装同包名的应用{name}，两个版本的签名不同，无法覆盖安装。"
+            return f"{stage}。系统返回 {code}" + (f" · {detail.strip()}" if detail else "。")
+
+    for marker in (r"Caused by:\s*(.+)", r"\b(?:Error|error|Failure):\s*(.+)", r"(unknown option .+)"):
+        for line in reversed(lines):
+            if match := re.search(marker, line):
+                return f"{stage}。工具返回 {match[1]}"
+
+    for line in reversed(lines):
+        if not re.match(r"^(?:at\s|\.\.\. \d+ more|Performing Streamed Install$)", line):
+            return f"{stage}。工具返回 {line}。详情见「原始日志」。"
+    return f"{stage}。工具未提供错误详情（退出码 {returncode}）。"
+
+
+def report_package_failure(stage: str, returncode: int, output: str) -> None:
+    post_install_log(f"[调试] 退出码：{returncode}")
+    post_install_log(f"[失败原因] {explain_package_failure(stage, returncode, output)}")
+
+
+def stream_package_install(command: list[str]) -> tuple[int, str]:
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as proc:
+        assert proc.stdout is not None
+        lines = []
+        for line in proc.stdout:
+            clean = line.strip()
+            if clean:
+                lines.append(clean)
+                post_install_log(clean)
+        return proc.wait(), "\n".join(lines)
 
 
 def post_status(text: str, *, tone: str = "neutral") -> None:
@@ -1594,30 +1636,18 @@ def choose_apk() -> None:
 
 def run_install_apk(apk_path: Path) -> None:
     try:
-        proc = subprocess.Popen(
-            [adb_path or "adb", "install", "-r", str(apk_path)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            clean = line.strip()
-            if clean:
-                post_install_log(clean)
-        proc.wait()
-        if proc.returncode == 0:
+        returncode, output = stream_package_install([adb_path or "adb", "install", "-r", str(apk_path)])
+        if returncode == 0:
             if ui_root is not None:
                 ui_root.after(0, lambda: set_status(f"APK 安装完成：{apk_path.name}", tone="success"))
                 ui_root.after(0, append_install_log, f"[完成] 安装成功：{apk_path.name}")
         else:
             if ui_root is not None:
                 ui_root.after(0, lambda: set_status(f"APK 安装失败：{apk_path.name}", tone="error"))
-                ui_root.after(0, append_install_log, f"[失败] 安装失败，退出码：{proc.returncode}")
+                report_package_failure("安装失败", returncode, output)
     except Exception as exc:
-        if ui_root is not None:
-            ui_root.after(0, lambda: set_status("APK 安装异常", tone="error"))
-            ui_root.after(0, append_install_log, f"[异常] {exc}")
+        post_status("APK 安装异常", tone="error")
+        post_install_log(f"[失败原因] 安装工具执行异常。{exc}")
     finally:
         if ui_root is not None:
             ui_root.after(0, set_install_buttons_enabled, True)
@@ -1698,7 +1728,8 @@ def run_convert_and_install_aab(aab_path: Path) -> None:
                 build_result = build_apks(compatible_aapt2)
         if build_result.returncode != 0:
             set_status(f"AAB 转换失败：{aab_path.name}", tone="error")
-            append_install_log(f"[失败] build-apks 退出码：{build_result.returncode}")
+            report_package_failure("安装包转换失败，尚未向设备发起安装",
+                                   build_result.returncode, build_result.stdout)
             return
 
         append_install_log(f"[完成] 已生成 APKS：{out_path}")
@@ -1710,30 +1741,18 @@ def run_convert_and_install_aab(aab_path: Path) -> None:
             f"--adb={adb_path}",
         ]
         append_install_log("[命令] " + " ".join(install_cmd))
-        proc = subprocess.Popen(
-            install_cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            clean = line.strip()
-            if clean:
-                post_install_log(clean)
-        proc.wait()
-        if proc.returncode == 0:
+        returncode, output = stream_package_install(install_cmd)
+        if returncode == 0:
             if ui_root is not None:
                 ui_root.after(0, lambda: set_status(f"AAB 转换并安装完成：{aab_path.name}", tone="success"))
                 ui_root.after(0, append_install_log, f"[完成] 安装成功：{out_path.name}")
         else:
             if ui_root is not None:
                 ui_root.after(0, lambda: set_status(f"APKS 安装失败：{out_path.name}", tone="error"))
-                ui_root.after(0, append_install_log, f"[失败] install-apks 退出码：{proc.returncode}")
+                report_package_failure("安装包已转换，但设备安装失败", returncode, output)
     except Exception as exc:
-        if ui_root is not None:
-            ui_root.after(0, lambda: set_status("AAB 转换/安装异常", tone="error"))
-            ui_root.after(0, append_install_log, f"[异常] {exc}")
+        post_status("AAB 转换/安装异常", tone="error")
+        post_install_log(f"[失败原因] 转换或安装工具执行异常。{exc}")
     finally:
         if ui_root is not None:
             ui_root.after(0, set_install_buttons_enabled, True)
