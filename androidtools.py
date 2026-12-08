@@ -2500,6 +2500,7 @@ def build_ui() -> None:
     log_area.rowconfigure(1, weight=1)
     tab_bar = tk.Frame(log_area, bg=UI_PANEL, bd=0)
     tab_bar.grid(row=0, column=0, sticky="ew")
+    tab_bar.columnconfigure(2, weight=1)
     tab_controls: list[tuple[ttk.Button, tk.Frame, tk.Frame]] = []
     selected_log_tab = 0
 
@@ -2519,6 +2520,7 @@ def build_ui() -> None:
         if focus:
             tab_controls[index][0].focus_set()
         update_log_tabs()
+        refresh_log_search(reset=True)
 
     def navigate_log_tabs(index: int) -> str:
         select_log_tab(index % len(tab_controls), focus=True)
@@ -2564,6 +2566,140 @@ def build_ui() -> None:
 
     plain_log_widget = add_log_tab("日志解读")
     install_log_widget = add_log_tab("原始日志", raw=True)
+    log_views = (plain_log_widget, install_log_widget)
+    # 30% UI_BORDER_SOFT composited over the solid UI_PANEL header.
+    search_bg = "#F8F9FB"
+    search_bar = tk.Frame(tab_bar, bg=search_bg, padx=8, pady=2, bd=0,
+                          highlightthickness=1, highlightbackground=UI_BORDER_SOFT)
+    search_bar.columnconfigure(0, weight=1)
+    search_query = tk.StringVar()
+    search_count = tk.StringVar()
+    search_entry = tk.Entry(search_bar, textvariable=search_query, width=14, bg=search_bg, fg=UI_TEXT,
+                           insertbackground=UI_TEXT, relief="flat", bd=0, highlightthickness=0,
+                           font=("SF Pro Text", 12))
+    search_entry.grid(row=0, column=0, padx=(3, 6), sticky="ew")
+    tk.Label(search_bar, textvariable=search_count, bg=search_bg, fg=UI_SUBTEXT, width=7,
+             font=("SF Pro Text", 10), anchor="center", bd=0).grid(row=0, column=1)
+    tk.Frame(search_bar, bg=UI_BORDER_SOFT, width=1, bd=0).grid(row=0, column=2, sticky="ns", padx=5)
+    search_open = False
+    search_job = None
+    matches: list[tuple[str, str]] = []
+    current_match = 0
+
+    def show_log_match(*, reveal: bool) -> None:
+        widget = log_views[selected_log_tab]
+        widget.tag_remove("log_current", "1.0", "end")
+        if not matches:
+            search_count.set("0/0" if search_query.get() else "")
+            return
+        start, end = matches[current_match]
+        widget.tag_add("log_current", start, end)
+        search_count.set(f"{current_match + 1}/{len(matches)}")
+        if reveal:
+            widget.see(start)
+
+    def refresh_log_search(*, reset: bool = False) -> None:
+        nonlocal matches, current_match, search_job
+        if search_job is not None:
+            root.after_cancel(search_job)
+            search_job = None
+        if not search_open:
+            return
+        for widget in log_views:
+            widget.tag_remove("log_match", "1.0", "end")
+            widget.tag_remove("log_current", "1.0", "end")
+        widget = log_views[selected_log_tab]
+        query = search_query.get()
+        matches = []
+        if query:
+            pattern = re.compile(re.escape(query), re.IGNORECASE)
+            for number, line in enumerate(widget.get("1.0", "end-1c").split("\n"), 1):
+                for hit in pattern.finditer(line):
+                    start, end = hit.span()
+                    matches.append((f"{number}.0 + {start} chars", f"{number}.0 + {end} chars"))
+            if matches:
+                widget.tag_add("log_match", *(index for match in matches for index in match))
+        current_match = 0 if reset else min(current_match, max(len(matches) - 1, 0))
+        show_log_match(reveal=reset)
+
+    def log_text_changed(event) -> None:
+        nonlocal search_job
+        widget = event.widget
+        if not widget.edit_modified():
+            return
+        widget.edit_modified(False)
+        if search_open and widget is log_views[selected_log_tab] and search_job is None:
+            search_job = root.after(100, refresh_log_search)
+
+    def move_log_match(step: int) -> str:
+        nonlocal current_match
+        if search_job is not None:
+            refresh_log_search()
+        if matches:
+            current_match = (current_match + step) % len(matches)
+            show_log_match(reveal=True)
+        return "break"
+
+    def open_log_search(_event=None) -> str:
+        nonlocal search_open
+        search_open = True
+        search_bar.grid(row=0, column=2, sticky="e", pady=(0, 6))
+        refresh_log_search(reset=True)
+        search_entry.focus_set()
+        search_entry.selection_range(0, "end")
+        return "break"
+
+    def close_log_search(_event=None) -> str:
+        nonlocal search_open, matches
+        search_open = False
+        refresh_log_search()
+        search_bar.grid_remove()
+        matches = []
+        for widget in log_views:
+            widget.tag_remove("log_match", "1.0", "end")
+            widget.tag_remove("log_current", "1.0", "end")
+        log_views[selected_log_tab].focus_set()
+        return "break"
+
+    style.layout("LogSearch.TButton", style.layout("LogTab.TButton"))
+    style.configure("LogSearch.TButton", background=search_bg, padding=(6, 3), anchor="center")
+
+    def search_icon(kind: str, color: str) -> tk.PhotoImage:
+        icon = tk.PhotoImage(master=search_bar, width=16, height=16)
+        for x in range(3, 13):
+            if kind == "close":
+                for y in (x, 15 - x):
+                    icon.put(color, to=(x, y - 1, x + 1, y + 2))
+                continue
+            distance = min(x - 3, 12 - x)
+            y = 9 - distance if kind == "up" else 5 + distance
+            icon.put(color, to=(x, y, x + 1, y + 2))
+        return icon
+
+    for column, kind, label, command in (
+        (3, "up", "上一个", lambda: move_log_match(-1)),
+        (4, "down", "下一个", lambda: move_log_match(1)),
+        (5, "close", "关闭", close_log_search),
+    ):
+        normal = search_icon(kind, UI_SUBTEXT)
+        active = search_icon(kind, BLUE)
+        button = ttk.Button(search_bar, text=label, compound="image", image=(normal, "focus", active, "active", active),
+                            command=command, style="LogSearch.TButton")
+        button.search_icons = (normal, active)
+        button.grid(row=0, column=column)
+        button.bind("<Return>", lambda _event, action=command: action())
+    search_query.trace_add("write", lambda *_args: refresh_log_search(reset=True))
+    search_entry.bind("<Return>", lambda _event: move_log_match(1))
+    search_entry.bind("<Shift-Return>", lambda _event: move_log_match(-1))
+    root.bind("<Command-f>", open_log_search)
+    root.bind("<Control-f>", open_log_search)
+    root.bind("<Escape>", lambda event: close_log_search(event) if search_open else None)
+    for widget in log_views:
+        widget.tag_configure("log_match", background="#FFEB70", foreground=UI_TEXT)
+        widget.tag_configure("log_current", background="#FF9F43", foreground=UI_TEXT)
+        widget.tag_raise("log_current", "log_match")
+        widget.bind("<<Modified>>", log_text_changed)
+        widget.bind("<Escape>", lambda event: close_log_search(event) if search_open else None)
     # Keep both panes mapped so switching never exposes the parent between redraws.
     tab_controls[selected_log_tab][2].tkraise()
     update_log_tabs()
